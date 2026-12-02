@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { joinCity, shoreRuns, thin, tilesFor, type City } from './city';
+import { CITY_MIN_ZOOM, CITY_ZOOM, cityZoomFor, joinCity, shoreRuns, thin, tilesFor, type City } from './city';
 
 describe('tilesFor', () => {
   test('finds the tile of a known place', () => {
@@ -89,5 +89,13 @@ describe('joinCity', () => {
     const city = joinCity([part('North Beach'), part('North Beach'), part('Chinatown')]);
     expect(city.places.map((p) => p.name)).toEqual(['North Beach', 'Chinatown']);
     expect(city.water).toHaveLength(3);
+  });
+});
+
+describe('cityZoomFor', () => {
+  test('one tile zoom less for each level out, down to the least', () => {
+    expect(cityZoomFor(0)).toBe(CITY_ZOOM);
+    expect(cityZoomFor(3)).toBe(CITY_ZOOM - 3);
+    expect(cityZoomFor(40)).toBe(CITY_MIN_ZOOM);
   });
 });

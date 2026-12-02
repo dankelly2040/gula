@@ -223,13 +223,43 @@ export function homeRegion(eaten: Eaten[], latest: { lat: number; lng: number } 
   return regionAround(middle.lat, middle.lng);
 }
 
-/** A box the size of Seattle's on the ground, with this coordinate in the middle. */
-export function regionAround(lat: number, lng: number): Bounds {
-  const halfLat = (SEATTLE.maxLat - SEATTLE.minLat) / 2;
+// --- Levels: how much of the world the map shows ---------------------------------
+// The map opens on a box the size of a city. That is level 0. Each level
+// after it is a box twice as wide and twice as tall, drawn with less detail,
+// so the user can move out from a city to a country.
+
+/** The widest level. A box at this level is about 3,400 km tall. */
+export const MAX_LEVEL = 7;
+// The zoom is 1 when a level 0 box fills the view, and 1/2 for level 1. The
+// map stays on its level until the box is this much smaller or bigger than
+// the view. The two numbers are far apart, so a level does not flip back and
+// forth while the fingers rest near a limit.
+const LEVEL_OUT_AT = 0.75;
+const LEVEL_IN_AT = 2.2;
+
+/** The level the map must show at this zoom, given the level it shows now. */
+export function levelForZoom(zoom: number, level: number): number {
+  'worklet';
+  const fill = zoom * 2 ** level;
+  if (fill >= LEVEL_OUT_AT && fill <= LEVEL_IN_AT) return level;
+  const best = Math.ceil(-Math.log2(zoom / LEVEL_OUT_AT));
+  // "+ 0" turns a negative zero into zero.
+  return Math.max(0, Math.min(MAX_LEVEL, best)) + 0;
+}
+
+/**
+ * A box with this coordinate in the middle. At level 0 it is the size of
+ * Seattle's on the ground; each level after doubles its width and height.
+ */
+export function regionAround(lat: number, lng: number, level = 0): Bounds {
+  const grow = 2 ** level;
+  const halfLat = ((SEATTLE.maxLat - SEATTLE.minLat) / 2) * grow;
   const seattleSquash = Math.cos(((SEATTLE.minLat + SEATTLE.maxLat) / 2) * RAD);
   const centerLat = Math.max(-80, Math.min(80, lat));
-  const halfLng =
-    (((SEATTLE.maxLng - SEATTLE.minLng) / 2) * seattleSquash) / Math.cos(centerLat * RAD);
+  const halfLng = Math.min(
+    180,
+    (((SEATTLE.maxLng - SEATTLE.minLng) / 2) * seattleSquash * grow) / Math.cos(centerLat * RAD)
+  );
   return {
     minLat: centerLat - halfLat,
     maxLat: centerLat + halfLat,

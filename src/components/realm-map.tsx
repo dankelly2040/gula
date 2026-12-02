@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 import {
   Canvas,
@@ -18,24 +18,28 @@ import {
   Easing,
   Extrapolation,
   interpolate,
+  useAnimatedReaction,
   useDerivedValue,
   useSharedValue,
   withDecay,
+  withSpring,
   withTiming,
   type SharedValue,
 } from 'react-native-reanimated';
 import { scheduleOnRN } from 'react-native-worklets';
 import linesJson from '@/data/realm-lines.json';
 import { colors } from '@/constants/theme';
-import type { City, CityPlace, Line } from '@/features/city';
+import type { City, CityPlace, CityTiles, Line } from '@/features/city';
 import { cellCorners, growBounds, type Bounds, type LatLng } from '@/features/grid';
 import {
   DISTRICTS,
   LATE_LABEL_DISTRICTS,
+  MAX_LEVEL,
   PLACES,
   SEATTLE,
   heatSources,
   kingdomForPoint,
+  levelForZoom,
   type Eaten,
   type Kingdom,
   type Place,
@@ -52,10 +56,18 @@ import {
 // Until the city has loaded, or when it cannot be loaded, the map falls back
 // to what ships with the app: Seattle's outline and district names.
 //
-// Everything is drawn once into paths in "base" coordinates (the region
-// fitted to the view). Moving and zooming only changes one transform on the
-// UI thread, and line widths are divided by the zoom so they stay the same
-// thickness on screen.
+// Everything is drawn into paths in "base" coordinates: the Web Mercator
+// plane, placed so that the frame (the box the map opens on) fills the view.
+// Moving and zooming only changes one transform on the UI thread, and line
+// widths are divided by the zoom so they stay the same thickness on screen.
+//
+// Base coordinates do not change while the user moves, so the camera never
+// has to be corrected. What changes is the region: the box the city is loaded
+// for. When the user moves away from its middle, or zooms out or in past
+// what its level is good for, the map asks its owner for a new region, and
+// the paths for the new city take the place of the old ones under the same
+// camera. A level is a box twice the size of the level before, with less
+// detail (see levels in features/realm).
 
 // The district borders in the file are not drawn since the grid: a district
 // is no longer a kingdom.
@@ -68,23 +80,30 @@ export type RealmSelection =
 
 /** A name to write on the map, at a coordinate. */
 type Props = {
-  /** The part of the world the map is fitted to. See homeRegion in features/realm. */
+  /**
+   * The box the map opens on: it fills the view at zoom 1. See homeRegion in
+   * features/realm. A new frame is a new map, and the camera goes back to it.
+   */
+  frame: Bounds;
+  /** The box the city is loaded for. It follows the view. */
   region: Bounds;
+  /** The level of the region: 0 is the size of the frame, each one after is twice as big. */
+  level: number;
   /** Where the phone is, when the user has allowed location. */
   me: { lat: number; lng: number } | null;
   /** The real city for this region, once it has loaded. */
-  city: City | null;
+  city: CityTiles | null;
   yourEaten: Eaten[];
   rivalEaten: Eaten[];
   selection: RealmSelection;
   onSelect: (next: RealmSelection) => void;
   /**
-   * Called when the user has dragged the map well away from the middle of
-   * its region. The owner answers with a region around this coordinate, and
-   * the map keeps the same view over it, so the drag can go on to the next
-   * part of the world.
+   * Called when the user has moved the view well away from the middle of the
+   * region, or zoomed past what its level is good for. The owner answers
+   * with a region around this coordinate at this level. The view does not
+   * change: only what is drawn under it.
    */
-  onMove: (center: { lat: number; lng: number }) => void;
+  onMove: (view: { lat: number; lng: number; level: number }) => void;
   /** Space at the bottom that other UI always covers (tab bar, log button). */
   restBottom: number;
   /** Space at the bottom the detail panel covers while something is selected. */
@@ -99,8 +118,14 @@ const MINOR_ROAD_WIDTH = 0.5;
 const FOCUS_WIDTH = 2;
 
 // --- Zoom ---------------------------------------------------------------------
-const MIN_SCALE = 1;
+// The zoom is 1 when the frame fills the view. All the way out, a box of the
+// widest level fills it.
+const MIN_SCALE = 2 ** -MAX_LEVEL;
 const MAX_SCALE = 16;
+// Past a limit the map still moves with the fingers, but less and less, and
+// goes back to the limit when they lift.
+const PAST_LIMIT = 0.3;
+const BACK_TO_LIMIT = { duration: 380, dampingRatio: 1 };
 const LABELS_FROM = 1.45; // district names fade in as the user moves in
 const LATE_LABELS_FROM = 2.6; // the six in the crowded middle wait longer
 const PLACES_FROM = 3.4; // pizza places appear closer still
@@ -114,28 +139,39 @@ const HEAT_MAX_RADIUS = 52;
 // Glows grow as the user zooms in, but slower than the map does, so a hot
 // spot stays a spot.
 const HEAT_ZOOM_GROWTH = 0.55;
+// Further out than this a glow stops getting smaller, so a city where the
+// user has eaten still shows as a spot on a map of the country.
+const HEAT_SMALLEST_AT = 0.3;
 
 const YOU_RGB = '200, 16, 46'; // colors.brand
 const RIVAL_RGB = '47, 125, 79'; // colors.rival
+const INK_RGB = '31, 27, 27'; // colors.ink
 // The city is the ground the heat sits on, so it stays quiet: no blue, water
 // one step off white, streets in thin ink. Only the shore is red.
 const WATER_COLOR = '#F2F3F5';
-const MAJOR_ROAD_COLOR = `rgba(${RIVAL_RGB}, 0.26)`;
-const MINOR_ROAD_COLOR = `rgba(${RIVAL_RGB}, 0.13)`;
+const MAJOR_ROAD_COLOR = `rgba(${INK_RGB}, 0.26)`;
+const MINOR_ROAD_COLOR = `rgba(${INK_RGB}, 0.13)`;
 
 const EASE_IN_OUT = Easing.bezier(0.77, 0, 0.175, 1);
 
 // --- Projection -----------------------------------------------------------------
-// At city scale a plain "degrees times cos(latitude)" projection is exact
-// enough, and it is trivially reversible for taps.
+// Web Mercator, the same plane as the grid and the tiles. It is right at
+// every level, from a city to a country, and it is reversible for taps.
 
-// The map can be dragged this far past the region, as a share of its size,
-// so the city is loaded and drawn that far out as well.
+// The city is loaded and drawn this far past the region, as a share of its
+// size, so there is ground under the view before the region follows it.
 export const CITY_OVERDRAW = 0.35;
-// When the view comes to rest this far from the middle of the region, as a
-// share of the region's size, the map asks for a region around the view. It
-// is less than CITY_OVERDRAW, so the ask always comes before the hard stop.
+// When the middle of the view is this far from the middle of the region, as
+// a share of the region's size, the map asks for a region around the view.
+// It is less than CITY_OVERDRAW, so the ask comes while there is still
+// ground under the view.
 const MOVE_AFTER = 0.2;
+// A drag can take the middle of the view this far past the region, as a
+// share of the region's size, plus half a view. The region follows the drag
+// long before that, so this only stops a drag when the app cannot answer.
+const PAST_REGION = 0.5;
+// The map does not go nearer to a pole than this. Mercator has no pole.
+const WORLD_LAT = 80;
 
 // Place names arrive in three steps as the user moves in. Each step only
 // takes the names that have room at that zoom.
@@ -146,10 +182,23 @@ type Projection = {
   toLatLng: (x: number, y: number) => { lat: number; lng: number };
 };
 
-function fit(width: number, height: number, restBottom: number, region: Bounds): Projection {
-  const squash = Math.cos((((region.minLat + region.maxLat) / 2) * Math.PI) / 180);
-  const worldWidth = (region.maxLng - region.minLng) * squash;
-  const worldHeight = region.maxLat - region.minLat;
+const RAD = Math.PI / 180;
+
+/** A latitude on the Mercator plane, in units the size of a degree of longitude. */
+function mercator(lat: number): number {
+  const clamped = Math.max(-85, Math.min(85, lat)) * RAD;
+  return Math.log(Math.tan(Math.PI / 4 + clamped / 2)) / RAD;
+}
+
+function fromMercator(y: number): number {
+  return (2 * Math.atan(Math.exp(y * RAD)) - Math.PI / 2) / RAD;
+}
+
+/** The projection that makes the frame fill the open part of the view. */
+function fit(width: number, height: number, restBottom: number, frame: Bounds): Projection {
+  const north = mercator(frame.maxLat);
+  const worldWidth = frame.maxLng - frame.minLng;
+  const worldHeight = north - mercator(frame.minLat);
   const padX = 22;
   const padTop = 18;
   const usableHeight = height - padTop - restBottom - 12;
@@ -158,12 +207,12 @@ function fit(width: number, height: number, restBottom: number, region: Bounds):
   const top = padTop + (usableHeight - worldHeight * k) / 2;
   return {
     toBase: (lat, lng) => ({
-      x: left + (lng - region.minLng) * squash * k,
-      y: top + (region.maxLat - lat) * k,
+      x: left + (lng - frame.minLng) * k,
+      y: top + (north - mercator(lat)) * k,
     }),
     toLatLng: (x, y) => ({
-      lat: region.maxLat - (y - top) / k,
-      lng: region.minLng + (x - left) / (squash * k),
+      lat: fromMercator(north - (y - top) / k),
+      lng: frame.minLng + (x - left) / k,
     }),
   };
 }
@@ -188,7 +237,42 @@ function cityPath(lines: Line[], project: Projection, close: boolean) {
   return builder.detach();
 }
 
-type NameLabel = { id: string; text: string; x: number; y: number; from?: number };
+type TilePaths = {
+  key: string;
+  water: ReturnType<typeof cityPath>;
+  shore: ReturnType<typeof cityPath>;
+  majorRoads: ReturnType<typeof cityPath>;
+  minorRoads: ReturnType<typeof cityPath>;
+};
+
+// The paths of the tiles already drawn, for each projection. Making a tile's
+// paths is the big piece of work on the screen, so it is done once per tile.
+// The oldest go when the list is full.
+const TILE_PATHS_KEPT = 90;
+const drawn = new WeakMap<Projection, Map<string, TilePaths>>();
+
+function tilePaths(project: Projection, key: string, city: City): TilePaths {
+  let kept = drawn.get(project);
+  if (!kept) {
+    kept = new Map();
+    drawn.set(project, kept);
+  }
+  let paths = kept.get(key);
+  if (!paths) {
+    paths = {
+      key,
+      water: cityPath(city.water, project, true),
+      shore: cityPath(city.coast, project, false),
+      majorRoads: cityPath(city.majorRoads, project, false),
+      minorRoads: cityPath(city.minorRoads, project, false),
+    };
+    kept.set(key, paths);
+    if (kept.size > TILE_PATHS_KEPT) kept.delete(kept.keys().next().value!);
+  }
+  return paths;
+}
+
+type NameLabel = { id: string; text: string; x: number; y: number; from?: number; ramp: number };
 
 const KIND_ORDER: Record<CityPlace['kind'], number> = { city: 0, suburb: 1, town: 1 };
 
@@ -202,7 +286,9 @@ function placeNames(
   project: Projection,
   font: SkFont,
   /** A point the names must stay clear of: the user's own mark and its word. */
-  keepClear: { x: number; y: number } | null
+  keepClear: { x: number; y: number } | null,
+  /** The zoom at which the region of these names fills the view: 1 at level 0. */
+  fill: number
 ): NameLabel[] {
   const ordered = [...places].sort(
     (a, b) => KIND_ORDER[a.kind] - KIND_ORDER[b.kind] || a.rank - b.rank || a.name.localeCompare(b.name)
@@ -214,8 +300,9 @@ function placeNames(
   const taken: (NameLabel & { width: number })[] = [];
   const height = 20;
   const markReach = 30;
-  for (const from of NAME_STEPS) {
-    const zoom = from ?? 1;
+  for (const step of NAME_STEPS) {
+    const from = step === undefined ? undefined : step * fill;
+    const zoom = from ?? fill;
     for (let i = 0; i < waiting.length; i++) {
       const name = waiting[i];
       if (!name) continue;
@@ -229,7 +316,15 @@ function placeNames(
         Math.abs(keepClear.x - name.x) * zoom < name.width / 2 + markReach / 2 &&
         Math.abs(keepClear.y - name.y) * zoom < markReach;
       if (!clear || onMark) continue;
-      taken.push({ id: `${name.text}:${i}`, text: name.text, x: name.x, y: name.y, from, width: name.width });
+      taken.push({
+        id: `${name.text}:${i}`,
+        text: name.text,
+        x: name.x,
+        y: name.y,
+        from,
+        ramp: 0.3 * fill,
+        width: name.width,
+      });
       waiting[i] = null as never;
     }
   }
@@ -254,8 +349,18 @@ function clamp(value: number, min: number, max: number) {
   return Math.max(min, Math.min(max, value));
 }
 
+/** The zoom past a limit: it follows the fingers, but less and less. */
+function soften(zoom: number) {
+  'worklet';
+  if (zoom < MIN_SCALE) return MIN_SCALE * Math.pow(zoom / MIN_SCALE, PAST_LIMIT);
+  if (zoom > MAX_SCALE) return MAX_SCALE * Math.pow(zoom / MAX_SCALE, PAST_LIMIT);
+  return zoom;
+}
+
 export function RealmMap({
+  frame,
   region,
+  level,
   me,
   city,
   yourEaten,
@@ -276,18 +381,38 @@ export function RealmMap({
   const scale = useSharedValue(1);
   const tx = useSharedValue(0);
   const ty = useSharedValue(0);
-  const grab = useSharedValue({ scale: 1, tx: 0, ty: 0, x: 0, y: 0 });
-  // How many of the two glides after a drag are still running.
-  const glides = useSharedValue(0);
+  const grab = useSharedValue({ tx: 0, ty: 0 });
+  // The pinch: the zoom the fingers ask for, which can be past a limit, and
+  // the last event, so each event only adds what changed since the one before.
+  const asked = useSharedValue(1);
+  const pinched = useSharedValue({ scale: 1, x: 0, y: 0, fingers: 0 });
+  // What a gesture hands to the JS side: where the camera came to rest, and
+  // a tap. The gestures only write here, so they are made once per view size
+  // and a new region in the middle of a pinch does not make new gestures
+  // under the user's fingers.
+  const rested = useSharedValue<{ tx: number; ty: number; zoom: number } | null>(null);
+  const tapped = useSharedValue<{ x: number; y: number; zoom: number } | null>(null);
+  // The region in base coordinates, and the part of the world the map can
+  // show. The limits of a drag come from these.
+  const box = useSharedValue({ x0: -1e6, y0: -1e6, x1: 1e6, y1: 1e6 });
+  const world = useSharedValue({ x0: -1e9, y0: -1e9, x1: 1e9, y1: 1e9 });
 
   const width = size?.width ?? 0;
   const height = size?.height ?? 0;
+  // The middle of the part of the view that other UI does not cover. The
+  // frame is fitted there, so "the middle of the view" is this point.
+  const midX = width / 2;
+  const midY = (height - restBottom) / 2;
 
+  const project = useMemo(
+    () => (size ? fit(size.width, size.height, restBottom, frame) : null),
+    [size, restBottom, frame]
+  );
+
+  // Seattle's outline, names and places, when any of Seattle can come into view.
+  const seattle = overlaps(growBounds(region, CITY_OVERDRAW), SEATTLE);
   const scene = useMemo(() => {
-    if (!size) return null;
-    const project = fit(size.width, size.height, restBottom, region);
-    // Seattle's outline, names and places, when any of Seattle can come into view.
-    const seattle = overlaps(growBounds(region, CITY_OVERDRAW), SEATTLE);
+    if (!project) return null;
     return {
       project,
       outline: seattle ? linePath(LINES.outline, project, true) : null,
@@ -301,19 +426,30 @@ export function RealmMap({
         : [],
       places: PLACES.map((p) => vec(project.toBase(p.lat, p.lng).x, project.toBase(p.lat, p.lng).y)),
     };
-  }, [size, restBottom, region]);
+  }, [project, seattle]);
 
-  // The real city, as paths. This is the big piece of work on the screen, so
-  // it only runs again for a new city or a new view size.
+  const regionBox = useMemo(() => {
+    if (!project) return null;
+    const northWest = project.toBase(region.maxLat, region.minLng);
+    const southEast = project.toBase(region.minLat, region.maxLng);
+    return { x0: northWest.x, y0: northWest.y, x1: southEast.x, y1: southEast.y };
+  }, [project, region]);
+  useEffect(() => {
+    if (regionBox) box.set(regionBox);
+  }, [regionBox, box]);
+  useEffect(() => {
+    if (!project) return;
+    const northWest = project.toBase(WORLD_LAT, -180);
+    const southEast = project.toBase(-WORLD_LAT, 180);
+    world.set({ x0: northWest.x, y0: northWest.y, x1: southEast.x, y1: southEast.y });
+  }, [project, world]);
+
+  // The real city, as paths, tile by tile. A tile drawn before comes from
+  // the list, so a new city only costs its new tiles.
   const ground = useMemo(() => {
-    if (!scene || !city) return null;
-    return {
-      water: cityPath(city.water, scene.project, true),
-      shore: cityPath(city.coast, scene.project, false),
-      majorRoads: cityPath(city.majorRoads, scene.project, false),
-      minorRoads: cityPath(city.minorRoads, scene.project, false),
-    };
-  }, [scene, city]);
+    if (!project || !city) return null;
+    return city.tiles.map((tile) => tilePaths(project, tile.key, tile.city));
+  }, [project, city]);
 
   const mePoint = scene && me ? scene.project.toBase(me.lat, me.lng) : null;
   const cityNames = useMemo(() => {
@@ -323,61 +459,61 @@ export function RealmMap({
       (p) =>
         p.lat >= drawn.minLat && p.lat <= drawn.maxLat && p.lng >= drawn.minLng && p.lng <= drawn.maxLng
     );
-    return placeNames(inside, scene.project, labelFont, mePoint);
+    return placeNames(inside, scene.project, labelFont, mePoint, 2 ** -level);
     // The mark's point is two numbers, new on every render; its coordinates say when it moved.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scene, city, region, labelFont, mePoint?.x, mePoint?.y]);
+  }, [scene, city, region, level, labelFont, mePoint?.x, mePoint?.y]);
 
-  // The view the map asked to keep when it called onMove: a coordinate, the
-  // point of the screen it was at, and the zoom.
-  const carried = useSharedValue<{
-    lat: number;
-    lng: number;
-    x: number;
-    y: number;
-    scale: number;
-  } | null>(null);
-
-  // A region the map asked for keeps the view it had, so a drag goes on
-  // without a jump. Any other new region is a new map: the camera goes back
-  // to the whole of it.
+  // A new frame is a new map: the camera goes back to the whole of it. A new
+  // region is not: it only changes what is drawn under the camera.
   useEffect(() => {
-    const keep = carried.get();
-    carried.set(null);
-    if (keep && scene) {
-      const at = scene.project.toBase(keep.lat, keep.lng);
-      scale.set(keep.scale);
-      tx.set(keep.x - at.x * keep.scale);
-      ty.set(keep.y - at.y * keep.scale);
-      return;
-    }
     scale.set(1);
     tx.set(0);
     ty.set(0);
-    // The scene is the one made for this region in the same render.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [region, scale, tx, ty, carried]);
+  }, [frame, scale, tx, ty]);
 
-  // Called when a drag or a pinch comes to rest. If the middle of the open
-  // part of the view is far from the middle of the region, ask for a region
-  // around it.
-  const settle = (restTx: number, restTy: number, zoom: number) => {
-    // One ask at a time: the answer to the first has not been drawn yet.
-    if (!scene || carried.get()) return;
-    const x = width / 2;
-    const y = (height - restBottom) / 2;
-    const { lat, lng } = scene.project.toLatLng((x - restTx) / zoom, (y - restTy) / zoom);
-    const offLat = Math.abs(lat - (region.minLat + region.maxLat) / 2);
-    const offLng = Math.abs(lng - (region.minLng + region.maxLng) / 2);
-    if (
-      offLat < (region.maxLat - region.minLat) * MOVE_AFTER &&
-      offLng < (region.maxLng - region.minLng) * MOVE_AFTER
-    ) {
-      return;
-    }
-    carried.set({ lat, lng, x, y, scale: zoom });
-    onMove({ lat, lng });
-  };
+  // Looks at where the camera is, and asks for a new region when the middle
+  // of the view is far from the middle of the region, or when the zoom is
+  // past what the region's level is good for.
+  const lastAsk = useRef<{ lat: number; lng: number; level: number } | null>(null);
+  const follow = useCallback(
+    (atTx: number, atTy: number, zoom: number) => {
+      if (!project || !regionBox) return;
+      const want = levelForZoom(zoom, level);
+      const x = (midX - atTx) / zoom;
+      const y = (midY - atTy) / zoom;
+      const near =
+        Math.abs(x - (regionBox.x0 + regionBox.x1) / 2) <=
+          (regionBox.x1 - regionBox.x0) * MOVE_AFTER &&
+        Math.abs(y - (regionBox.y0 + regionBox.y1) / 2) <=
+          (regionBox.y1 - regionBox.y0) * MOVE_AFTER;
+      if (want === level && near) return;
+      const { lat, lng } = project.toLatLng(x, y);
+      // The same ask twice gets the same answer: near a pole the region
+      // cannot follow the view, and it must not be asked for again and again.
+      const last = lastAsk.current;
+      if (
+        last &&
+        last.level === want &&
+        Math.abs(last.lat - lat) < 1e-9 &&
+        Math.abs(last.lng - lng) < 1e-9
+      ) {
+        return;
+      }
+      lastAsk.current = { lat, lng, level: want };
+      onMove({ lat, lng, level: want });
+    },
+    [project, regionBox, level, onMove, midX, midY]
+  );
+  useAnimatedReaction(
+    () => rested.value,
+    (at) => {
+      if (!at) return;
+      rested.set(null);
+      scheduleOnRN(follow, at.tx, at.ty, at.zoom);
+    },
+    [follow]
+  );
 
   // The kingdom the selection is in, as a shape.
   const focusKingdom =
@@ -440,52 +576,108 @@ export function RealmMap({
     }
 
     const move = { duration: 460, easing: EASE_IN_OUT };
-    scale.set(withTiming(target.scale, move));
-    tx.set(withTiming(size.width / 2 - target.x * target.scale, move));
-    ty.set(withTiming(openHeight / 2 - target.y * target.scale, move));
+    const toTx = size.width / 2 - target.x * target.scale;
+    const toTy = openHeight / 2 - target.y * target.scale;
+    const toScale = target.scale;
+    // When the camera is there, the region may have to follow it.
+    scale.set(
+      withTiming(toScale, move, (finished) => {
+        'worklet';
+        if (finished) rested.set({ tx: toTx, ty: toTy, zoom: toScale });
+      })
+    );
+    tx.set(withTiming(toTx, move));
+    ty.set(withTiming(toTy, move));
     // Only a new selection moves the camera, not a resize or a re-render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusKey]);
 
   // --- Gestures -------------------------------------------------------------------
-  const handleTap = (bx: number, by: number, zoom: number) => {
-    if (!scene) return;
-    if (zoom >= PLACES_FROM) {
-      const reach = PLACE_TAP_REACH / zoom;
-      let best: Place | null = null;
-      let bestDistance = reach;
-      PLACES.forEach((place, i) => {
-        const d = Math.hypot(scene.places[i].x - bx, scene.places[i].y - by);
-        if (d < bestDistance) {
-          best = place;
-          bestDistance = d;
+  const handleTap = useCallback(
+    (bx: number, by: number, zoom: number) => {
+      if (!scene) return;
+      if (zoom >= PLACES_FROM) {
+        const reach = PLACE_TAP_REACH / zoom;
+        let best: Place | null = null;
+        let bestDistance = reach;
+        PLACES.forEach((place, i) => {
+          const d = Math.hypot(scene.places[i].x - bx, scene.places[i].y - by);
+          if (d < bestDistance) {
+            best = place;
+            bestDistance = d;
+          }
+        });
+        if (best) {
+          onSelect({ kind: 'place', place: best });
+          return;
         }
-      });
-      if (best) {
-        onSelect({ kind: 'place', place: best });
-        return;
       }
-    }
-    const { lat, lng } = scene.project.toLatLng(bx, by);
-    onSelect({ kind: 'kingdom', kingdom: kingdomForPoint(lat, lng) });
-  };
+      const { lat, lng } = scene.project.toLatLng(bx, by);
+      onSelect({ kind: 'kingdom', kingdom: kingdomForPoint(lat, lng) });
+    },
+    [scene, onSelect]
+  );
+  useAnimatedReaction(
+    () => tapped.value,
+    (at) => {
+      if (!at) return;
+      tapped.set(null);
+      scheduleOnRN(handleTap, at.x, at.y, at.zoom);
+    },
+    [handleTap]
+  );
+
+  // The region follows the camera while it moves, not only when it comes to
+  // rest: in a drag, in a pinch and on the way to a selection. So the map
+  // fills in under the fingers, and a drag does not come to an edge.
+  useAnimatedReaction(
+    () => {
+      const zoom = scale.value;
+      const b = box.value;
+      const x = (midX - tx.value) / zoom;
+      const y = (midY - ty.value) / zoom;
+      const far =
+        Math.abs(x - (b.x0 + b.x1) / 2) > (b.x1 - b.x0) * MOVE_AFTER ||
+        Math.abs(y - (b.y0 + b.y1) / 2) > (b.y1 - b.y0) * MOVE_AFTER;
+      return far || levelForZoom(zoom, level) !== level;
+    },
+    (ask, before) => {
+      if (ask && !before) scheduleOnRN(follow, tx.value, ty.value, scale.value);
+    },
+    [level, follow, midX, midY]
+  );
 
   const gesture = useMemo(() => {
-    // How far the map may be dragged off: a third of the view past each edge.
+    // How far the map may go: the middle of the view stays in the world,
+    // and, while a finger is down, near the region (see PAST_REGION).
+    const worldLimits = (s: number) => {
+      'worklet';
+      const w = world.get();
+      return {
+        minX: midX - w.x1 * s,
+        maxX: midX - w.x0 * s,
+        minY: midY - w.y1 * s,
+        maxY: midY - w.y0 * s,
+      };
+    };
     const limits = (s: number) => {
       'worklet';
+      const b = box.get();
+      const w = worldLimits(s);
+      const pastX = (b.x1 - b.x0) * PAST_REGION + midX / s;
+      const pastY = (b.y1 - b.y0) * PAST_REGION + midY / s;
       return {
-        minX: width - width * s - width * 0.35,
-        maxX: width * 0.35,
-        minY: height - height * s - height * 0.35,
-        maxY: height * 0.35,
+        minX: Math.max(w.minX, midX - (b.x1 + pastX) * s),
+        maxX: Math.min(w.maxX, midX - (b.x0 - pastX) * s),
+        minY: Math.max(w.minY, midY - (b.y1 + pastY) * s),
+        maxY: Math.min(w.maxY, midY - (b.y0 - pastY) * s),
       };
     };
 
     const pan = Gesture.Pan()
       .maxPointers(1)
       .onStart(() => {
-        grab.set({ scale: scale.get(), tx: tx.get(), ty: ty.get(), x: 0, y: 0 });
+        grab.set({ tx: tx.get(), ty: ty.get() });
       })
       .onUpdate((e) => {
         const start = grab.get();
@@ -494,37 +686,61 @@ export function RealmMap({
         ty.set(clamp(start.ty + e.translationY, l.minY, l.maxY));
       })
       .onEnd((e) => {
-        const l = limits(scale.get());
-        // When both glides have stopped by themselves, see if the map has to
+        // A glide is only held to the world: the region follows it as it goes.
+        const l = worldLimits(scale.get());
+        // When a glide has stopped by itself, see if the region has to
         // follow. A glide that a new touch cut short does not count.
-        glides.set(2);
         const rest = (finished?: boolean) => {
           'worklet';
-          if (!finished) return;
-          glides.set(glides.get() - 1);
-          if (glides.get() === 0) scheduleOnRN(settle, tx.get(), ty.get(), scale.get());
+          if (finished) rested.set({ tx: tx.get(), ty: ty.get(), zoom: scale.get() });
         };
         tx.set(withDecay({ velocity: e.velocityX, clamp: [l.minX, l.maxX] }, rest));
         ty.set(withDecay({ velocity: e.velocityY, clamp: [l.minY, l.maxY] }, rest));
       });
 
     // Two fingers zoom about the point between them, and carry the map along
-    // if that point moves.
+    // if that point moves. Each event adds what changed since the one
+    // before, so the map does not jump when a finger lifts or comes back.
     const pinch = Gesture.Pinch()
       .onStart((e) => {
-        grab.set({ scale: scale.get(), tx: tx.get(), ty: ty.get(), x: e.focalX, y: e.focalY });
+        asked.set(scale.get());
+        pinched.set({ scale: e.scale, x: e.focalX, y: e.focalY, fingers: e.numberOfPointers });
       })
       .onUpdate((e) => {
-        const start = grab.get();
-        const next = clamp(start.scale * e.scale, MIN_SCALE, MAX_SCALE);
-        const ratio = next / start.scale;
+        const before = pinched.get();
+        pinched.set({ scale: e.scale, x: e.focalX, y: e.focalY, fingers: e.numberOfPointers });
+        // With one finger left, the point between the fingers is that finger.
+        if (e.numberOfPointers < 2 || before.fingers < 2 || before.scale <= 0) return;
+        const now = scale.get();
+        asked.set(asked.get() * (e.scale / before.scale));
+        const next = soften(asked.get());
+        const ratio = next / now;
         const l = limits(next);
         scale.set(next);
-        tx.set(clamp(e.focalX - (start.x - start.tx) * ratio, l.minX, l.maxX));
-        ty.set(clamp(e.focalY - (start.y - start.ty) * ratio, l.minY, l.maxY));
+        tx.set(clamp(e.focalX - (before.x - tx.get()) * ratio, l.minX, l.maxX));
+        ty.set(clamp(e.focalY - (before.y - ty.get()) * ratio, l.minY, l.maxY));
       })
       .onEnd(() => {
-        scheduleOnRN(settle, tx.get(), ty.get(), scale.get());
+        const now = scale.get();
+        const next = clamp(now, MIN_SCALE, MAX_SCALE);
+        if (next === now) {
+          rested.set({ tx: tx.get(), ty: ty.get(), zoom: now });
+          return;
+        }
+        // Past a limit: go back to it, about the point between the fingers.
+        const at = pinched.get();
+        const ratio = next / now;
+        const l = limits(next);
+        const restTx = clamp(at.x - (at.x - tx.get()) * ratio, l.minX, l.maxX);
+        const restTy = clamp(at.y - (at.y - ty.get()) * ratio, l.minY, l.maxY);
+        scale.set(
+          withSpring(next, BACK_TO_LIMIT, (finished) => {
+            'worklet';
+            if (finished) rested.set({ tx: restTx, ty: restTy, zoom: next });
+          })
+        );
+        tx.set(withSpring(restTx, BACK_TO_LIMIT));
+        ty.set(withSpring(restTy, BACK_TO_LIMIT));
       });
 
     const tap = Gesture.Tap()
@@ -532,13 +748,11 @@ export function RealmMap({
       .onEnd((e, success) => {
         if (!success) return;
         const s = scale.get();
-        scheduleOnRN(handleTap, (e.x - tx.get()) / s, (e.y - ty.get()) / s, s);
+        tapped.set({ x: (e.x - tx.get()) / s, y: (e.y - ty.get()) / s, zoom: s });
       });
 
     return Gesture.Race(Gesture.Simultaneous(pan, pinch), tap);
-    // handleTap closes over the scene and the callback, which change with them.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [width, height, scene, onSelect, onMove, region, restBottom]);
+  }, [midX, midY, box, world, grab, asked, pinched, rested, tapped, scale, tx, ty]);
 
   // --- Values every frame derives from the zoom -----------------------------------
   const camera = useDerivedValue(() => [
@@ -586,31 +800,42 @@ export function RealmMap({
               {/* The city: water, streets, then the shore on top of both. */}
               {ground ? (
                 <>
-                  <Path path={ground.water} color={WATER_COLOR} />
-                  <Path
-                    path={ground.minorRoads}
-                    style="stroke"
-                    strokeWidth={minorRoadWidth}
-                    strokeJoin="round"
-                    strokeCap="round"
-                    color={MINOR_ROAD_COLOR}
-                  />
-                  <Path
-                    path={ground.majorRoads}
-                    style="stroke"
-                    strokeWidth={majorRoadWidth}
-                    strokeJoin="round"
-                    strokeCap="round"
-                    color={MAJOR_ROAD_COLOR}
-                  />
-                  <Path
-                    path={ground.shore}
-                    style="stroke"
-                    strokeWidth={shoreWidth}
-                    strokeJoin="round"
-                    strokeCap="round"
-                    color={colors.brand}
-                  />
+                  {ground.map((tile) => (
+                    <Path key={`water:${tile.key}`} path={tile.water} color={WATER_COLOR} />
+                  ))}
+                  {ground.map((tile) => (
+                    <Path
+                      key={`minor:${tile.key}`}
+                      path={tile.minorRoads}
+                      style="stroke"
+                      strokeWidth={minorRoadWidth}
+                      strokeJoin="round"
+                      strokeCap="round"
+                      color={MINOR_ROAD_COLOR}
+                    />
+                  ))}
+                  {ground.map((tile) => (
+                    <Path
+                      key={`major:${tile.key}`}
+                      path={tile.majorRoads}
+                      style="stroke"
+                      strokeWidth={majorRoadWidth}
+                      strokeJoin="round"
+                      strokeCap="round"
+                      color={MAJOR_ROAD_COLOR}
+                    />
+                  ))}
+                  {ground.map((tile) => (
+                    <Path
+                      key={`shore:${tile.key}`}
+                      path={tile.shore}
+                      style="stroke"
+                      strokeWidth={shoreWidth}
+                      strokeJoin="round"
+                      strokeCap="round"
+                      color={colors.brand}
+                    />
+                  ))}
                 </>
               ) : scene.outline ? (
                 <Path
@@ -689,6 +914,7 @@ export function RealmMap({
                       x={label.x}
                       y={label.y}
                       from={label.from}
+                      ramp={label.ramp}
                       font={labelFont}
                       scale={scale}
                     />
@@ -744,8 +970,12 @@ function HeatGlow({
   scale: SharedValue<number>;
 }) {
   // On screen the glow grows as scale^HEAT_ZOOM_GROWTH, so in base
-  // coordinates it shrinks as the camera moves in.
-  const r = useDerivedValue(() => radius * Math.pow(scale.value, HEAT_ZOOM_GROWTH - 1));
+  // coordinates it shrinks as the camera moves in. Far out it keeps one size
+  // on screen.
+  const r = useDerivedValue(
+    () =>
+      (radius * Math.pow(Math.max(scale.value, HEAT_SMALLEST_AT), HEAT_ZOOM_GROWTH)) / scale.value
+  );
   return (
     <Circle cx={x} cy={y} r={r}>
       <RadialGradient
@@ -760,7 +990,8 @@ function HeatGlow({
 
 /**
  * A name in the sign capitals, the same size at every zoom. With `from` it
- * stays hidden until the user has moved in that far. `below` moves it down
+ * stays hidden until the user has moved in that far, and `ramp` is how much
+ * further in it is fully there. `below` moves it down
  * from its point, in screen points.
  */
 function MapLabel({
@@ -768,6 +999,7 @@ function MapLabel({
   x,
   y,
   from,
+  ramp = 0.3,
   below = 4,
   color = colors.ink,
   font,
@@ -777,6 +1009,8 @@ function MapLabel({
   x: number;
   y: number;
   from?: number;
+  /** How much further in the name is fully there. */
+  ramp?: number;
   below?: number;
   color?: string;
   font: SkFont;
@@ -791,7 +1025,7 @@ function MapLabel({
   const opacity = useDerivedValue(() =>
     from === undefined
       ? 1
-      : interpolate(scale.value, [from, from + 0.3], [0, 1], Extrapolation.CLAMP)
+      : interpolate(scale.value, [from, from + ramp], [0, 1], Extrapolation.CLAMP)
   );
   return (
     <Group transform={transform} opacity={opacity}>

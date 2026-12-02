@@ -16,7 +16,7 @@ import {
   useKingdomName,
   useMyCoords,
 } from '@/hooks/use-realm-names';
-import { useCity } from '@/hooks/use-city';
+import { useCity, useSettled } from '@/hooks/use-city';
 import { CITY_CREDIT } from '@/lib/city-tiles';
 import { getCurrentCoords, type Coords } from '@/lib/location';
 import { useDraftLogStore } from '@/state/draft-log';
@@ -25,7 +25,8 @@ import { CITY_OVERDRAW, RealmMap, type RealmSelection } from '@/components/realm
 import { CircleButton, PillButton } from '@/components/sticker';
 import { LOG_BUTTON_CLEARANCE } from '@/components/log-button';
 import { colors, fonts, fontSize, spacing, STICKER_SHADOW_RGB } from '@/constants/theme';
-import { cellGroundRadius, growBounds } from '@/features/grid';
+import { cityZoomFor } from '@/features/city';
+import { cellGroundRadius, growBounds, type Bounds } from '@/features/grid';
 import {
   districtById,
   homeRegion,
@@ -57,6 +58,16 @@ import {
 // Roughly what the detail panel covers at the bottom of the map, so a
 // selection is centered in the part that stays open.
 const PANEL_COVER = 250;
+// From this level out the map shows much more than one city, so the
+// headline names none.
+const NO_CITY_FROM_LEVEL = 2;
+// A new level's city is asked for when the level has not changed for this
+// long. One pinch can pass through several levels, and each is a megabyte or
+// two of tiles, so the levels in between are not downloaded.
+const LEVEL_SETTLE_MS = 180;
+
+/** Where the user has taken the map: a point and a level, on the frame it started from. */
+type MapView = { frame: Bounds; lat: number; lng: number; level: number };
 
 
 const NO_PIZZA: Eaten[] = [];
@@ -80,9 +91,10 @@ export default function Realm() {
   // user has already allowed location; the locate button is what asks.
   const queryClient = useQueryClient();
   const { data: me = null, refetch: findMe } = useMyCoords();
-  // Where the user has taken the map: set when they drag it away from its
-  // region, and by the locate button when they are outside it.
-  const [around, setAround] = useState<Coords | null>(null);
+  // Where the locate button has put the map, when the user was outside it.
+  const [base, setBase] = useState<Coords | null>(null);
+  // Where the user has taken the map from there, by dragging or zooming.
+  const [view, setView] = useState<MapView | null>(null);
 
   // Bumped on every visit to the tab so the header replays its landing.
   const [runId, setRunId] = useState(0);
@@ -113,11 +125,26 @@ export default function Realm() {
   // The map opens where you are, when location is allowed, framed on the
   // pizzas you have eaten around there. Without location it opens on the city
   // of your latest pizza, and with no located pizza either, on Seattle.
-  const region = useMemo(() => {
-    if (around) return regionAround(around.lat, around.lng);
+  const home = useMemo(() => {
+    if (base) return regionAround(base.lat, base.lng);
     return homeRegion(yourEaten, me ?? latest);
-  }, [around, yourEaten, latest, me]);
-  const city = useCityName(region);
+  }, [base, yourEaten, latest, me]);
+  // The frame is the box the map is fitted to. Once the user has moved the
+  // map it stays the one they started from, so a new position from the phone
+  // does not take the map away from them.
+  const frame = view?.frame ?? home;
+  const level = view?.level ?? 0;
+  // The region is the box the city is loaded for. It follows the view, and
+  // is bigger at each level out.
+  const region = useMemo(
+    () => (view ? regionAround(view.lat, view.lng, view.level) : home),
+    [view, home]
+  );
+  const moveTo = useCallback(
+    (next: { lat: number; lng: number; level: number }) => setView({ frame, ...next }),
+    [frame]
+  );
+  const city = useCityName(region, level < NO_CITY_FROM_LEVEL);
 
   // Where you have eaten, so the places list can mark those spots.
   const yourSpots = useMemo(() => new Set(yourEaten.map(spotKey)), [yourEaten]);
@@ -129,10 +156,17 @@ export default function Realm() {
 
   // Every point on the map is in a kingdom, so a tap always names one. A
   // second tap on the open kingdom closes it.
-  // The real city for the region, and a little past it, since the map can
-  // be dragged a little past it.
-  const cityBounds = useMemo(() => growBounds(region, CITY_OVERDRAW), [region]);
-  const { data: cityData = null } = useCity(cityBounds);
+  // The real city for the region, and a little past it, since the view can
+  // be a little past it. Less detail at each level out.
+  const settledLevel = useSettled(level, LEVEL_SETTLE_MS);
+  const cityAsk = useMemo(() => {
+    // While the level is still changing, stay on the level it left, around
+    // the place the view is now.
+    const box =
+      view && level !== settledLevel ? regionAround(view.lat, view.lng, settledLevel) : region;
+    return { bounds: growBounds(box, CITY_OVERDRAW), zoom: cityZoomFor(settledLevel) };
+  }, [view, region, level, settledLevel]);
+  const { data: cityData = null } = useCity(cityAsk.bounds, cityAsk.zoom);
 
   // The locate button: find the phone, asking for permission if it has to,
   // bring that place onto the map, and open the kingdom the user is in.
@@ -147,7 +181,10 @@ export default function Realm() {
       return;
     }
     queryClient.setQueryData(MY_COORDS_KEY, coords);
-    if (!withinBounds(region, coords.lat, coords.lng)) setAround(coords);
+    if (!withinBounds(region, coords.lat, coords.lng)) {
+      setBase(coords);
+      setView(null);
+    }
     setSelection({ kind: 'kingdom', kingdom: kingdomForPoint(coords.lat, coords.lng) });
   }, [queryClient, region]);
 
@@ -201,14 +238,16 @@ export default function Realm() {
 
       <View style={styles.mapWrap}>
         <RealmMap
+          frame={frame}
           region={region}
+          level={level}
           me={me}
           city={cityData}
           yourEaten={yourEaten}
           rivalEaten={NO_PIZZA}
           selection={selection}
           onSelect={select}
-          onMove={setAround}
+          onMove={moveTo}
           restBottom={restBottom}
           panelBottom={restBottom + PANEL_COVER}
         />

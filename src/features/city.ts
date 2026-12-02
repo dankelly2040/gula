@@ -27,6 +27,13 @@ export type City = {
   places: CityPlace[];
 };
 
+/**
+ * A city as the tiles it came in, with its place names joined. The map draws
+ * each tile once and keeps it, so a new box that shares tiles with the one
+ * before only costs the tiles that are new.
+ */
+export type CityTiles = { tiles: { key: string; city: City }[]; places: CityPlace[] };
+
 export type TileId = { z: number; x: number; y: number };
 
 /**
@@ -34,6 +41,17 @@ export type TileId = { z: number; x: number; y: number };
  * the size of the map's region is about a dozen tiles.
  */
 export const CITY_ZOOM = 11;
+/** The least detail the map asks for. Below this the tiles have no roads. */
+export const CITY_MIN_ZOOM = 4;
+
+/**
+ * The tile zoom for a level of the map (see levels in features/realm). A
+ * level shows twice the width of the one before, and one tile zoom less
+ * covers twice the width, so every level is about a dozen tiles.
+ */
+export function cityZoomFor(level: number): number {
+  return Math.max(CITY_MIN_ZOOM, CITY_ZOOM - level);
+}
 
 const RAD = Math.PI / 180;
 

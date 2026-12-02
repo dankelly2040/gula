@@ -31,17 +31,22 @@ export function useKingdomName(kingdom: Kingdom): string | null | undefined {
   return useQuery(kingdomNameQuery(kingdom)).data;
 }
 
-/** The city the map is showing, from the middle of its region. */
-export function useCityName(region: Bounds): string | null {
+/**
+ * The city the map is showing, from the middle of its region. With `enabled`
+ * false it asks nothing and answers null: a region much bigger than a city
+ * has no one city to name.
+ */
+export function useCityName(region: Bounds, enabled = true): string | null {
   const lat = (region.minLat + region.maxLat) / 2;
   const lng = (region.minLng + region.maxLng) / 2;
   const { data } = useQuery({
     queryKey: ['city-name', lat.toFixed(2), lng.toFixed(2)],
     queryFn: async () => (region === SEATTLE ? 'Seattle' : await cityNameAt(lat, lng)),
+    enabled,
     staleTime: Infinity,
     gcTime: Infinity,
   });
-  return data ?? null;
+  return enabled ? (data ?? null) : null;
 }
 
 export const MY_COORDS_KEY = ['my-coords'];

@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import {
   DISTRICTS,
+  MAX_LEVEL,
   PLACES,
   SEATTLE,
   TIERS,
@@ -14,8 +15,10 @@ import {
   kingdomForPoint,
   kingdomLeader,
   kingdomsLed,
+  levelForZoom,
   placesInKingdom,
   pointsByKingdom,
+  regionAround,
   visibleLabelDistricts,
   visibleTiers,
   withinBounds,
@@ -216,5 +219,52 @@ describe('territory points', () => {
     ]);
     expect(sources).toHaveLength(2);
     expect(sources.find((s) => s.lat === inBallard.lat)?.points).toBe(25);
+  });
+});
+
+describe('levels', () => {
+  const mid = { lat: 40.7, lng: -74 };
+
+  test('doubles the box at each level and keeps its middle', () => {
+    const city = regionAround(mid.lat, mid.lng);
+    const wide = regionAround(mid.lat, mid.lng, 3);
+    expect(wide.maxLat - wide.minLat).toBeCloseTo((city.maxLat - city.minLat) * 8, 9);
+    expect(wide.maxLng - wide.minLng).toBeCloseTo((city.maxLng - city.minLng) * 8, 9);
+    expect((wide.minLat + wide.maxLat) / 2).toBeCloseTo(mid.lat, 9);
+    expect((wide.minLng + wide.maxLng) / 2).toBeCloseTo(mid.lng, 9);
+  });
+
+  test('stays on its level while the box is near the size of the view', () => {
+    expect(levelForZoom(1, 0)).toBe(0);
+    expect(levelForZoom(0.8, 0)).toBe(0);
+    expect(levelForZoom(16, 0)).toBe(0);
+    expect(levelForZoom(0.5, 1)).toBe(1);
+    expect(levelForZoom(1, 1)).toBe(1);
+  });
+
+  test('goes out a level when the box is much smaller than the view', () => {
+    expect(levelForZoom(0.7, 0)).toBe(1);
+    expect(levelForZoom(0.3, 0)).toBe(2);
+    expect(levelForZoom(0.3, 1)).toBe(2);
+  });
+
+  test('comes back in when the box is much bigger than the view', () => {
+    expect(levelForZoom(1.2, 1)).toBe(0);
+    expect(levelForZoom(0.3, 3)).toBe(2);
+    expect(levelForZoom(4, 5)).toBe(0);
+  });
+
+  test('does not flip between two levels at one zoom', () => {
+    for (let zoom = 0.004; zoom < 16; zoom *= 1.07) {
+      for (let level = 0; level <= MAX_LEVEL; level++) {
+        const next = levelForZoom(zoom, level);
+        expect(levelForZoom(zoom, next)).toBe(next);
+      }
+    }
+  });
+
+  test('stops at the widest level', () => {
+    expect(levelForZoom(2 ** -MAX_LEVEL / 4, 0)).toBe(MAX_LEVEL);
+    expect(levelForZoom(2 ** -MAX_LEVEL / 4, MAX_LEVEL)).toBe(MAX_LEVEL);
   });
 });
