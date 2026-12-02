@@ -21,6 +21,13 @@ export const colors = {
 
   // Reserved accents
   gold: '#B8923E', // points only
+  // Another player on the Realm: their heat, their dot and their figures.
+  // Basil green, chosen by Dan on November 30, 2026 over navy, steel blue and
+  // aubergine: with the red and the white page it gives the Italian flag.
+  // Black was wrong for a player, because the place names on the map are
+  // black. Never a tap color. Red and green are hard to tell apart for some
+  // people, so a player's name and figures must always say who is who.
+  rival: '#2F7D4F',
 
   // Score zones (Vom to Nirvana): one monotonic ramp, faded so it sits on
   // white without shouting.

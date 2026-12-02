@@ -51,7 +51,7 @@ import {
 // player's pizzas yet: that needs the server (public logs summed per
 // kingdom). An invented rival stood in for one until November 2026 and was
 // removed before beta testers joined, so that nothing on the map is made up.
-// The map can still draw a second player in charcoal (`rivalEaten`), and the
+// The map can still draw a second player in basil green (`rivalEaten`, `colors.rival`), and the
 // rules for one are in features/realm (`kingdomLeader`, `kingdomsLed`).
 
 // Roughly what the detail panel covers at the bottom of the map, so a

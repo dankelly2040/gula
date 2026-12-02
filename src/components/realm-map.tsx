@@ -116,7 +116,7 @@ const HEAT_MAX_RADIUS = 52;
 const HEAT_ZOOM_GROWTH = 0.55;
 
 const YOU_RGB = '200, 16, 46'; // colors.brand
-const RIVAL_RGB = '31, 27, 27'; // colors.ink
+const RIVAL_RGB = '47, 125, 79'; // colors.rival
 // The city is the ground the heat sits on, so it stays quiet: no blue, water
 // one step off white, streets in thin ink. Only the shore is red.
 const WATER_COLOR = '#F2F3F5';
